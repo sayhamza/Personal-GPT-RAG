@@ -278,7 +278,3 @@ Checks:
 - running container states (dev/prod layouts)
 - backend/frontend/qdrant endpoints
 - docker local volume usage summary
-
-## Recommended Next Architecture Step
-
-Add migration-first schema control (Alembic) as the sole schema authority and keep ORM `create_all` optional (dev fallback only). This eliminates schema drift risks across environments.
