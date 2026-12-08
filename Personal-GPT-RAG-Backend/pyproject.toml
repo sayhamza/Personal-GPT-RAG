@@ -1,0 +1,16 @@
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+filterwarnings = ["ignore::DeprecationWarning"]
+markers = [
+    "unit: Fast, hermetic unit tests",
+    "integration: Tests that require running services",
+]
+
+[tool.coverage.run]
+source = ["app"]
+omit = ["app/workers/*", "tests/*"]
+
+[tool.coverage.report]
+fail_under = 80
+show_missing = true

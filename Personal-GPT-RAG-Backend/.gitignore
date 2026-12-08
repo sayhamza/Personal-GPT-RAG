@@ -1,0 +1,47 @@
+# ── Runtime data (Qdrant, uploads) ──
+data/
+.cache/
+
+# ── Runtime markers ──
+.qdrant-initialized
+
+# ── Environment secrets ──
+.env
+.env.*
+!.env.example
+credentials/
+*.pem
+*.key
+*.crt
+*.cer
+*.p12
+*.pfx
+*.jks
+*.secrets
+
+# ── TLS certificates ──
+certbot/
+
+# ── Python ──
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+.venv/
+venv/
+
+# ── IDE ──
+.idea/
+*.swp
+*.swo
+
+# ── OS ──
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# ── Redis ──
+dump.rdb
+
+# ── Logs ──
+*.log

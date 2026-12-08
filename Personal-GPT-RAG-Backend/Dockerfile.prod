@@ -1,0 +1,51 @@
+FROM python:3.11-slim AS deps
+
+WORKDIR /app
+
+COPY requirements.txt .
+RUN --mount=type=cache,target=/root/.cache/pip \
+    pip install --prefix=/install -r requirements.txt gunicorn
+
+
+FROM python:3.11-slim
+
+# System deps for OCR + PDF processing
+# libgl1 is the correct package name on Debian Bookworm (libgl1-mesa-glx was removed)
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    tesseract-ocr \
+    tesseract-ocr-urd \
+    tesseract-ocr-hin \
+    tesseract-ocr-eng \
+    libgl1 \
+    libglib2.0-0 \
+    poppler-utils \
+    curl \
+    && rm -rf /var/lib/apt/lists/*
+
+# Copy installed Python packages from deps stage
+COPY --from=deps /install /usr/local
+
+# Create non-root user
+RUN groupadd -r appuser && useradd -r -g appuser -d /app -s /sbin/nologin appuser
+
+WORKDIR /app
+
+COPY --chown=appuser:appuser . .
+
+# Ensure upload directory exists with correct ownership
+RUN mkdir -p /app/uploads && chown appuser:appuser /app/uploads
+
+USER appuser
+
+EXPOSE 8000
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+    CMD curl -f http://localhost:8000/api/v1/readyz || exit 1
+
+CMD ["gunicorn", "app.main:app", \
+    "--worker-class", "uvicorn.workers.UvicornWorker", \
+    "--workers", "2", \
+    "--bind", "0.0.0.0:8000", \
+    "--timeout", "120", \
+    "--graceful-timeout", "30", \
+    "--access-logfile", "-"]

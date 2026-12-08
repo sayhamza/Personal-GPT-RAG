@@ -1,0 +1,116 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "Qdrant",
+      "type": "shell",
+      "command": "qdrant.exe --config-path ${workspaceFolder}/infra/qdrant.yaml",
+      "isBackground": true,
+      "presentation": {
+        "group": "services",
+        "reveal": "always",
+        "panel": "dedicated"
+      },
+      "problemMatcher": []
+    },
+    {
+      "label": "Redis",
+      "type": "shell",
+      "command": "redis-server.exe",
+      "isBackground": true,
+      "presentation": {
+        "group": "services",
+        "reveal": "always",
+        "panel": "dedicated"
+      },
+      "problemMatcher": []
+    },
+    {
+      "label": "Neo4j",
+      "type": "shell",
+      "command": "neo4j.bat console",
+      "isBackground": true,
+      "presentation": {
+        "group": "services",
+        "reveal": "always",
+        "panel": "dedicated"
+      },
+      "problemMatcher": []
+    },
+    {
+      "label": "Backend API",
+      "type": "shell",
+      "command": "python -m uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload",
+      "isBackground": true,
+      "options": {
+        "cwd": "${workspaceFolder}/backend"
+      },
+      "presentation": {
+        "group": "services",
+        "reveal": "always",
+        "panel": "dedicated"
+      },
+      "problemMatcher": []
+    },
+    {
+      "label": "Celery Worker",
+      "type": "shell",
+      "command": "python -m celery -A app.workers.celery_app worker --loglevel=info --pool=solo",
+      "isBackground": true,
+      "options": {
+        "cwd": "${workspaceFolder}/backend"
+      },
+      "presentation": {
+        "group": "services",
+        "reveal": "always",
+        "panel": "dedicated"
+      },
+      "problemMatcher": []
+    },
+    {
+      "label": "Frontend",
+      "type": "shell",
+      "command": "npm start",
+      "isBackground": true,
+      "options": {
+        "cwd": "${workspaceFolder}/frontend/RAG-UI"
+      },
+      "presentation": {
+        "group": "services",
+        "reveal": "always",
+        "panel": "dedicated"
+      },
+      "problemMatcher": []
+    },
+    {
+      "label": "MySQL",
+      "type": "shell",
+      "command": "\"C:\\Program Files\\MySQL\\MySQL Server 8.0\\bin\\mysql.exe\" -u root -proot -e \"SELECT 'MySQL OK' AS status;\"",
+      "isBackground": false,
+      "presentation": {
+        "group": "services",
+        "reveal": "always",
+        "panel": "dedicated"
+      },
+      "problemMatcher": []
+    },
+    {
+      "label": "Start All Services",
+      "dependsOn": [
+        "MySQL",
+        "Qdrant",
+        "Redis",
+        "Neo4j",
+        "Backend API",
+        "Celery Worker",
+        "Frontend"
+      ],
+      "dependsOrder": "parallel",
+      "problemMatcher": [],
+      "group": {
+        "kind": "build",
+        "isDefault": true
+      }
+    }
+  ]
+}

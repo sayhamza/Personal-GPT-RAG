@@ -1,0 +1,273 @@
+services:
+  # ── FastAPI Backend ──
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    env_file:
+      - .env
+    environment:
+      - QDRANT_HOST=qdrant
+      - NEO4J_URI=bolt://neo4j:7687
+      - REDIS_URL=redis://redis:6379/0
+      - CELERY_BROKER_URL=redis://redis:6379/1
+      - CELERY_RESULT_BACKEND=redis://redis:6379/2
+      - MYSQL_HOST=mysql
+      - MYSQL_USER=root
+      - MYSQL_PASSWORD=${MYSQL_ROOT_PASSWORD:-root}
+      - UPLOAD_DIR=/app/uploads
+    volumes:
+      - .:/app
+      - upload_data:/app/uploads
+    depends_on:
+      qdrant:
+        condition: service_healthy
+      neo4j:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      mysql:
+        condition: service_healthy
+    command: >
+      uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+    develop:
+      watch:
+        - path: ./app
+          action: sync         # volume mount already keeps code live; sync avoids full rebuild
+          target: /app/app
+        - path: ./requirements.txt
+          action: rebuild      # only reinstall packages when deps actually change
+    networks:
+      - personal-gpt-net
+
+  # ── Celery Worker (async ingestion) ──
+  celery-worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    healthcheck:
+      disable: true
+    env_file:
+      - .env
+    environment:
+      - QDRANT_HOST=qdrant
+      - NEO4J_URI=bolt://neo4j:7687
+      - REDIS_URL=redis://redis:6379/0
+      - CELERY_BROKER_URL=redis://redis:6379/1
+      - CELERY_RESULT_BACKEND=redis://redis:6379/2
+      - MYSQL_HOST=mysql
+      - MYSQL_USER=root
+      - MYSQL_PASSWORD=${MYSQL_ROOT_PASSWORD:-root}
+      - UPLOAD_DIR=/app/uploads
+    volumes:
+      - .:/app
+      - upload_data:/app/uploads
+    depends_on:
+      redis:
+        condition: service_healthy
+      mysql:
+        condition: service_healthy
+    command: >
+      celery -A app.workers.celery_app worker --loglevel=info --concurrency=2
+    develop:
+      watch:
+        - path: ./app
+          action: sync         # volume mount already keeps code live; sync avoids full rebuild
+          target: /app/app
+        - path: ./requirements.txt
+          action: rebuild      # only reinstall packages when deps actually change
+    networks:
+      - personal-gpt-net
+
+  # ── Qdrant Vector Database ──
+  qdrant:
+    build:
+      context: ./infra
+      dockerfile: qdrant.Dockerfile
+    restart: unless-stopped
+    ports:
+      - "6333:6333"
+      - "6334:6334"
+    volumes:
+      - qdrant_data:/qdrant/storage
+    environment:
+      QDRANT__SERVICE__GRPC_PORT: 6334
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:6333/healthz"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - personal-gpt-net
+
+  # ── Neo4j Graph Database ──
+  neo4j:
+    image: neo4j:5.24-community
+    restart: unless-stopped
+    ports:
+      - "7474:7474"
+      - "7687:7687"
+    environment:
+      NEO4J_AUTH: neo4j/${NEO4J_PASSWORD:-neo4j}
+      NEO4J_PLUGINS: '["apoc"]'
+      NEO4J_server_memory_heap_initial__size: 512m
+      NEO4J_server_memory_heap_max__size: 1G
+    volumes:
+      - neo4j_data:/data
+    healthcheck:
+      test: ["CMD", "cypher-shell", "-u", "neo4j", "-p", "${NEO4J_PASSWORD:-neo4j}", "RETURN 1"]
+      interval: 10s
+      timeout: 10s
+      retries: 15
+      start_period: 60s
+    networks:
+      - personal-gpt-net
+
+  # ── Redis (cache + Celery broker + sessions) ──
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    command: redis-server --appendonly yes --maxmemory 256mb --maxmemory-policy allkeys-lru
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    networks:
+      - personal-gpt-net
+
+  # ── MySQL Database (auth, audit, metadata) ──
+  mysql:
+    image: mysql:8.0
+    restart: unless-stopped
+    ports:
+      - "3307:3306"
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-root}
+      MYSQL_DATABASE: personal_gpt
+    volumes:
+      - mysql_data:/var/lib/mysql
+      - ./scripts/init_mysql.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+    command: >
+      --character-set-server=utf8mb4
+      --collation-server=utf8mb4_unicode_ci
+      --innodb-buffer-pool-size=256M
+      --max-connections=200
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-u", "root", "-p${MYSQL_ROOT_PASSWORD:-root}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+    networks:
+      - personal-gpt-net
+
+  # ── Prometheus (metrics scraping) ──
+  prometheus:
+    build:
+      context: ./infra
+      dockerfile: prometheus.Dockerfile
+    restart: unless-stopped
+    ports:
+      - "9090:9090"
+    volumes:
+      - prometheus_data:/prometheus
+    healthcheck:
+      test: ["CMD", "promtool", "check", "healthy", "--url=http://localhost:9090"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+    networks:
+      - personal-gpt-net
+
+  # ── Grafana (dashboards & visualization) ──
+  grafana:
+    build:
+      context: ./infra
+      dockerfile: grafana.Dockerfile
+    restart: unless-stopped
+    ports:
+      - "9091:3000"
+    environment:
+      - GF_SECURITY_ADMIN_USER=${GRAFANA_ADMIN_USER:-admin}
+      - GF_SECURITY_ADMIN_PASSWORD=${GRAFANA_ADMIN_PASSWORD:-admin}
+      - GF_USERS_ALLOW_SIGN_UP=false
+      - GF_PATHS_PROVISIONING=/etc/grafana/provisioning
+      # SMTP for alerting
+      - GF_SMTP_ENABLED=true
+      - GF_SMTP_HOST=smtp.gmail.com:587
+      - GF_SMTP_USER=${GRAFANA_SMTP_USER:-}
+      - GF_SMTP_PASSWORD=${GRAFANA_SMTP_PASSWORD:-}
+      - GF_SMTP_FROM_ADDRESS=${GRAFANA_SMTP_USER:-}
+      - GF_SMTP_FROM_NAME=Personal GPT Alerts
+      - GF_SMTP_STARTTLS_POLICY=MandatoryStartTLS
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./infra/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./infra/grafana/dashboards:/etc/grafana/dashboards:ro
+    depends_on:
+      prometheus:
+        condition: service_healthy
+    networks:
+      - personal-gpt-net
+
+  # ── React Frontend (dev mode, hot-reload) ──
+  frontend:
+    build:
+      context: ../Personal-GPT-RAG-UI
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    environment:
+      - REACT_APP_API_BASE_URL=http://localhost:8000
+      - REACT_APP_WS_URL=ws://localhost:8000
+      - CHOKIDAR_USEPOLLING=true
+      - WDS_SOCKET_PORT=0
+      - HOST=0.0.0.0
+      - DANGEROUSLY_DISABLE_HOST_CHECK=true
+    volumes:
+      - ../Personal-GPT-RAG-UI:/app
+      - frontend_node_modules:/app/node_modules
+    depends_on:
+      - api
+    networks:
+      - personal-gpt-net
+
+  # ── ngrok tunnel (exposes api to GitHub Pages via permanent static domain) ──
+  ngrok:
+    build:
+      context: ./infra
+      dockerfile: ngrok.Dockerfile
+    restart: unless-stopped
+    command: http api:8000 --url=manager-juniper-colonial.ngrok-free.dev
+    environment:
+      NGROK_AUTHTOKEN: ${NGROK_AUTHTOKEN}
+    ports:
+      - "4040:4040"  # ngrok web inspector UI
+    depends_on:
+      - api
+    networks:
+      - personal-gpt-net
+
+volumes:
+  qdrant_data:
+  neo4j_data:
+  redis_data:
+  mysql_data:
+  upload_data:
+  prometheus_data:
+  grafana_data:
+  frontend_node_modules:
+
+networks:
+  personal-gpt-net:
+    driver: bridge

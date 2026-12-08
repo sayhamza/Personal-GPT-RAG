@@ -1,0 +1,325 @@
+# ══════════════════════════════════════════════════════════════
+# Production Compose – run with:
+#   docker compose -f docker-compose.prod.yml up -d --build
+#
+# Required env vars (set in shell or .env at repo root):
+#   NEO4J_PASSWORD, REDIS_PASSWORD
+# Optional:
+#   DOMAIN (for TLS), APP_PORT (default 80)
+# ══════════════════════════════════════════════════════════════
+
+services:
+  # ── Nginx (reverse proxy – frontend served separately via GitHub Pages) ──
+  nginx:
+    image: nginx:1.27-alpine
+    ports:
+      - "${APP_PORT:-80}:80"
+      - "443:443"
+    volumes:
+      - ./infra/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./infra/shared-locations.conf:/etc/nginx/conf.d/shared-locations.conf:ro
+      - certbot_www:/var/www/certbot:ro
+      - certbot_certs:/etc/letsencrypt:ro
+    depends_on:
+      api:
+        condition: service_healthy
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    deploy:
+      resources:
+        limits:
+          memory: 128M
+    networks:
+      - personal-gpt-net
+
+  # ── Certbot (TLS certificate renewal) ──
+  certbot:
+    image: certbot/certbot:latest
+    volumes:
+      - certbot_www:/var/www/certbot
+      - certbot_certs:/etc/letsencrypt
+    # To obtain initial cert, run:
+    #   docker compose -f docker-compose.prod.yml run --rm certbot \
+    #     certonly --webroot -w /var/www/certbot -d YOUR_DOMAIN --agree-tos -m YOUR_EMAIL
+    # Renewal runs via entrypoint below (checks every 12h)
+    entrypoint: "/bin/sh -c 'trap exit TERM; while :; do certbot renew --quiet; sleep 12h & wait $${!}; done'"
+    profiles:
+      - tls
+    networks:
+      - personal-gpt-net
+
+  # ── FastAPI Backend ──
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile.prod
+    expose:
+      - "8000"
+    env_file:
+      - .env
+    environment:
+      - QDRANT_HOST=qdrant
+      - NEO4J_URI=bolt://neo4j:7687
+      - REDIS_URL=redis://:${REDIS_PASSWORD}@redis:6379/0
+      - CELERY_BROKER_URL=redis://:${REDIS_PASSWORD}@redis:6379/1
+      - CELERY_RESULT_BACKEND=redis://:${REDIS_PASSWORD}@redis:6379/2
+      - MYSQL_HOST=mysql
+      - MYSQL_PASSWORD=${MYSQL_PASSWORD}
+      - MYSQL_USER=${MYSQL_USER:-appuser}
+      - ENVIRONMENT=production
+      - COOKIE_SECURE=true
+      - COOKIE_SAMESITE=${COOKIE_SAMESITE:-none}
+      - COOKIE_DOMAIN=${COOKIE_DOMAIN:-}
+      - CORS_ORIGINS=${CORS_ORIGINS:-http://localhost,http://localhost:80}
+      - UPLOAD_DIR=/app/uploads
+      - LOG_FORMAT=json
+      - ROCR_VISIBLE_DEVICES=0
+      - HIP_VISIBLE_DEVICES=0
+    volumes:
+      - upload_data:/app/uploads
+    depends_on:
+      qdrant:
+        condition: service_healthy
+      neo4j:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      mysql:
+        condition: service_healthy
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "5"
+    deploy:
+      resources:
+        limits:
+          memory: 4G
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/api/v1/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+    networks:
+      - personal-gpt-net
+
+  # ── Celery Worker (async ingestion) ──
+  celery-worker:
+    build:
+      context: .
+      dockerfile: Dockerfile.prod
+    env_file:
+      - .env
+    environment:
+      - QDRANT_HOST=qdrant
+      - NEO4J_URI=bolt://neo4j:7687
+      - REDIS_URL=redis://:${REDIS_PASSWORD}@redis:6379/0
+      - CELERY_BROKER_URL=redis://:${REDIS_PASSWORD}@redis:6379/1
+      - CELERY_RESULT_BACKEND=redis://:${REDIS_PASSWORD}@redis:6379/2
+      - MYSQL_HOST=mysql
+      - MYSQL_PASSWORD=${MYSQL_PASSWORD}
+      - MYSQL_USER=${MYSQL_USER:-appuser}
+      - UPLOAD_DIR=/app/uploads
+      - LOG_FORMAT=json
+      - ROCR_VISIBLE_DEVICES=0
+      - HIP_VISIBLE_DEVICES=0
+    volumes:
+      - upload_data:/app/uploads
+    depends_on:
+      - api
+      - redis
+      - mysql
+    command: >
+      celery -A app.workers.celery_app worker --loglevel=warning --concurrency=2
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "5"
+    deploy:
+      resources:
+        limits:
+          memory: 4G
+    networks:
+      - personal-gpt-net
+
+  # ── Qdrant Vector Database ──
+  qdrant:
+    build:
+      context: ./infra
+      dockerfile: qdrant.Dockerfile
+    expose:
+      - "6333"
+      - "6334"
+    volumes:
+      - qdrant_data:/qdrant/storage
+    environment:
+      QDRANT__SERVICE__GRPC_PORT: 6334
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:6333/healthz"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    deploy:
+      resources:
+        limits:
+          memory: 2G
+    networks:
+      - personal-gpt-net
+
+  # ── Neo4j Graph Database ──
+  neo4j:
+    image: neo4j:5.24-community
+    expose:
+      - "7687"
+    environment:
+      NEO4J_AUTH: neo4j/${NEO4J_PASSWORD}
+      NEO4J_PLUGINS: '["apoc"]'
+      NEO4J_server_memory_heap_initial__size: 512m
+      NEO4J_server_memory_heap_max__size: 1G
+    volumes:
+      - neo4j_data:/data
+    healthcheck:
+      test: ["CMD", "cypher-shell", "-u", "neo4j", "-p", "${NEO4J_PASSWORD}", "RETURN 1"]
+      interval: 10s
+      timeout: 10s
+      retries: 10
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    deploy:
+      resources:
+        limits:
+          memory: 1536M
+    networks:
+      - personal-gpt-net
+
+  # ── Redis (with authentication) ──
+  redis:
+    image: redis:7-alpine
+    expose:
+      - "6379"
+    volumes:
+      - redis_data:/data
+    command: >
+      redis-server
+      --appendonly yes
+      --maxmemory 256mb
+      --maxmemory-policy allkeys-lru
+      --requirepass ${REDIS_PASSWORD}
+    healthcheck:
+      test: ["CMD", "redis-cli", "-a", "${REDIS_PASSWORD}", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+    networks:
+      - personal-gpt-net
+
+  # ── MySQL Database ──
+  mysql:
+    image: mysql:8.0
+    expose:
+      - "3306"
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD}
+      MYSQL_DATABASE: personal_gpt
+      MYSQL_USER: ${MYSQL_USER:-appuser}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD}
+    volumes:
+      - mysql_data:/var/lib/mysql
+      - ./scripts/init_mysql.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    command: >
+      --character-set-server=utf8mb4
+      --collation-server=utf8mb4_unicode_ci
+      --default-time-zone=+00:00
+      --max-connections=200
+      --innodb-buffer-pool-size=512M
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-u", "root", "-p${MYSQL_ROOT_PASSWORD}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    deploy:
+      resources:
+        limits:
+          memory: 1G
+    networks:
+      - personal-gpt-net
+
+  # ── Backup (daily cron – Qdrant snapshots + Neo4j dump + MySQL dump) ──
+  backup:
+    image: alpine:3.19
+    volumes:
+      - qdrant_data:/data/qdrant:ro
+      - neo4j_data:/data/neo4j:ro
+      - redis_data:/data/redis:ro
+      - backups:/backups
+    environment:
+      - MYSQL_HOST=mysql
+      - MYSQL_ROOT_PASSWORD=${MYSQL_ROOT_PASSWORD}
+    entrypoint: "/bin/sh -c 'apk add --no-cache tar gzip mysql-client && while true; do
+      STAMP=$$(date +%Y%m%d_%H%M%S);
+      tar czf /backups/qdrant_$$STAMP.tar.gz -C /data/qdrant .;
+      tar czf /backups/neo4j_$$STAMP.tar.gz -C /data/neo4j .;
+      cp /data/redis/appendonly.aof /backups/redis_$$STAMP.aof 2>/dev/null || true;
+      mysqldump -h mysql -u root -p$$MYSQL_ROOT_PASSWORD --single-transaction personal_gpt | gzip > /backups/mysql_$$STAMP.sql.gz 2>/dev/null || true;
+      find /backups -mtime +7 -delete;
+      sleep 86400;
+      done'"
+    depends_on:
+      mysql:
+        condition: service_healthy
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+    networks:
+      - personal-gpt-net
+
+volumes:
+  qdrant_data:
+  neo4j_data:
+  redis_data:
+  mysql_data:
+  upload_data:
+  certbot_www:
+  certbot_certs:
+  backups:
+
+networks:
+  personal-gpt-net:
+    driver: bridge

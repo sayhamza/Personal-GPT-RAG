@@ -1,0 +1,56 @@
+groups:
+  - name: api_errors
+    rules:
+      - alert: HighErrorRate
+        expr: sum(rate(http_requests_total{status=~"5.."}[5m])) / sum(rate(http_requests_total[5m])) > 0.05
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "High HTTP error rate (>5%)"
+          description: "Error rate is {{ $value | humanizePercentage }} over the last 5 minutes."
+
+      - alert: HighLatency
+        expr: histogram_quantile(0.95, sum(rate(http_request_duration_seconds_bucket[5m])) by (le)) > 10
+        for: 3m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High p95 latency (>10s)"
+          description: "p95 latency is {{ $value }}s over the last 5 minutes."
+
+      - alert: LLMErrors
+        expr: sum(rate(llm_requests_total{status="error"}[5m])) > 0.1
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "LLM API errors detected"
+          description: "LLM error rate is {{ $value }} req/s."
+
+      - alert: CircuitBreakerOpen
+        expr: circuit_breaker_state == 1
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Circuit breaker OPEN for {{ $labels.service }}"
+          description: "Service {{ $labels.service }} circuit breaker has been open for over 1 minute."
+
+      - alert: IngestionFailures
+        expr: sum(rate(ingestion_tasks_total{status="failed"}[10m])) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Document ingestion failures"
+          description: "Ingestion failure rate is {{ $value }} tasks/s over the last 10 minutes."
+
+      - alert: LowCacheHitRate
+        expr: sum(rate(cache_operations_total{operation="get",result="hit"}[10m])) / sum(rate(cache_operations_total{operation="get"}[10m])) < 0.3
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Cache hit rate below 30%"
+          description: "Cache hit rate is {{ $value | humanizePercentage }}."
